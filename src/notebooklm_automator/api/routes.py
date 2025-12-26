@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
@@ -17,10 +18,19 @@ from notebooklm_automator.api.models import (
 )
 from notebooklm_automator.core.automator import NotebookLMAutomator
 
-
 router = APIRouter()
 
-_automator_instance: NotebookLMAutomator = None
+_automator_instance: NotebookLMAutomator | None = None
+
+
+def _safe_close_page(automator: NotebookLMAutomator) -> None:
+    """Safely close the Playwright page to avoid leaking pages."""
+    try:
+        page = getattr(automator, "page", None)
+        if page:
+            page.close()
+    except Exception:
+        pass
 
 
 def get_automator() -> NotebookLMAutomator:
@@ -33,8 +43,10 @@ def get_automator() -> NotebookLMAutomator:
                 status_code=500,
                 detail="NOTEBOOKLM_URL environment variable not set",
             )
+
         port = int(os.getenv("NOTEBOOKLM_CHROME_PORT", "9222"))
         _automator_instance = NotebookLMAutomator(notebook_url=url, port=port)
+
         try:
             _automator_instance.connect()
         except Exception as e:
@@ -42,6 +54,7 @@ def get_automator() -> NotebookLMAutomator:
                 status_code=500,
                 detail=f"Failed to connect to NotebookLM: {str(e)}",
             )
+
     return _automator_instance
 
 
@@ -51,25 +64,30 @@ def upload_sources(
     automator: NotebookLMAutomator = Depends(get_automator),
 ):
     """Upload one or more sources to the notebook."""
-    sources_data = [s.model_dump() for s in request.sources]
-    results_data = automator.add_sources(sources_data)
+    try:
+        sources_data = [s.model_dump() for s in request.sources]
+        results_data = automator.add_sources(sources_data)
 
-    results = [SourceResult(**r) for r in results_data]
-    overall_success = all(r.success for r in results)
-    automator.page.close()
-    return UploadResponse(overall_success=overall_success, results=results)
+        results = [SourceResult(**r) for r in results_data]
+        overall_success = all(r.success for r in results)
+
+        return UploadResponse(overall_success=overall_success, results=results)
+    finally:
+        _safe_close_page(automator)
 
 
 @router.post("/sources/clear", response_model=ClearSourcesResponse)
 def clear_sources(automator: NotebookLMAutomator = Depends(get_automator)):
     """Clear all sources from the notebook."""
-    result = automator.clear_sources()
-    automator.page.close()
-    return ClearSourcesResponse(
-        success=result.get("success", False),
-        count=result.get("count", 0),
-        message=result.get("message"),
-    )
+    try:
+        result = automator.clear_sources()
+        return ClearSourcesResponse(
+            success=result.get("success", False),
+            count=result.get("count", 0),
+            message=result.get("message"),
+        )
+    finally:
+        _safe_close_page(automator)
 
 
 @router.post("/audio/generate", response_model=GenerateAudioResponse)
@@ -84,10 +102,11 @@ def generate_audio(
             language=request.language,
             prompt=request.prompt,
         )
-        automator.page.close()
         return GenerateAudioResponse(job_id=job_id, status="started")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _safe_close_page(automator)
 
 
 @router.get("/audio/status/{job_id}", response_model=AudioStatusResponse)
@@ -96,19 +115,20 @@ def check_audio_status(
     automator: NotebookLMAutomator = Depends(get_automator),
 ):
     """Check the status of audio generation."""
-    status_data = automator.get_audio_status(job_id)
+    try:
+        status_data = automator.get_audio_status(job_id)
 
-    download_url = None
-    if status_data["status"] == "completed":
-        download_url = automator.get_download_url(job_id)
-    else:
-        automator.page.close()
+        download_url = None
+        if status_data.get("status") == "completed":
+            download_url = automator.get_download_url(job_id)
 
-    return AudioStatusResponse(
-        job_id=job_id,
-        status=status_data["status"],
-        download_url=download_url,
-    )
+        return AudioStatusResponse(
+            job_id=job_id,
+            status=status_data.get("status"),
+            download_url=download_url,
+        )
+    finally:
+        _safe_close_page(automator)
 
 
 @router.get("/audio/file/{job_id}")
@@ -117,22 +137,24 @@ def get_audio_download_url(
     automator: NotebookLMAutomator = Depends(get_automator),
 ):
     """Return the direct download URL for generated audio."""
-    status_data = automator.get_audio_status(job_id)
-    if status_data["status"] != "completed":
-        raise HTTPException(
-            status_code=400,
-            detail="Audio generation not completed or failed",
-        )
+    try:
+        status_data = automator.get_audio_status(job_id)
+        if status_data.get("status") != "completed":
+            raise HTTPException(
+                status_code=400,
+                detail="Audio generation not completed or failed",
+            )
 
-    url = automator.get_download_url(job_id)
-    automator.page.close()
-    if not url:
-        raise HTTPException(
-            status_code=500,
-            detail="Could not retrieve download URL",
-        )
+        url = automator.get_download_url(job_id)
+        if not url:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not retrieve download URL",
+            )
 
-    return {"url": url}
+        return {"url": url}
+    finally:
+        _safe_close_page(automator)
 
 
 @router.get("/audio/download/{job_id}")
@@ -144,49 +166,49 @@ def download_audio_file(
 
     Returns the actual audio file content as binary data.
     """
-    status_data = automator.get_audio_status(job_id)
+    try:
+        status_data = automator.get_audio_status(job_id)
+        if status_data.get("status") != "completed":
+            raise HTTPException(
+                status_code=400,
+                detail="Audio generation not completed or failed",
+            )
 
-    if status_data["status"] != "completed":
-        raise HTTPException(
-            status_code=400,
-            detail="Audio generation not completed or failed",
+        # Download by clicking Download button in UI (uses browser's fast QUIC/HTTP3)
+        result = automator.download_audio_file(job_id)
+        if not result:
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to download audio file",
+            )
+
+        content, file_name, file_size = result
+        safe_file_name = re.sub(r"[^A-Za-z0-9._-]+", "_", file_name)
+
+        return Response(
+            content=content,
+            media_type="audio/mp4",
+            headers={
+                "Content-Disposition": f"attachment; filename={safe_file_name}",
+                "Content-Length": str(file_size),
+            },
         )
-
-    # Download by clicking Download button in UI (uses browser's fast QUIC/HTTP3)
-    result = automator.download_audio_file(job_id)
-    automator.page.close()
-
-    if not result:
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to download audio file",
-        )
-
-    content, file_name, file_size = result
-
-    import re
-    safe_file_name = re.sub(r"[^A-Za-z0-9._-]+", "_", file_name)
-
-    return Response(
-        content=content,
-        media_type="audio/mp4",
-        headers={
-            "Content-Disposition": f"attachment; filename={safe_file_name}",
-            "Content-Length": str(file_size),
-        },
-    )
+    finally:
+        _safe_close_page(automator)
 
 
 @router.post("/studio/clear", response_model=ClearStudioResponse)
 def clear_studio(automator: NotebookLMAutomator = Depends(get_automator)):
     """Delete all generated audio items."""
-    result = automator.clear_studio()
-    automator.page.close()
-    return ClearStudioResponse(
-        success=result.get("success", False),
-        count=result.get("count", 0),
-        message=result.get("message"),
-    )
+    try:
+        result = automator.clear_studio()
+        return ClearStudioResponse(
+            success=result.get("success", False),
+            count=result.get("count", 0),
+            message=result.get("message"),
+        )
+    finally:
+        _safe_close_page(automator)
 
 
 # Test type to directory mapping
@@ -255,14 +277,7 @@ def run_tests(test_type: str = "all", verbose: bool = False):
 
 
 def _parse_test_summary(output: str) -> dict:
-    """Parse pytest output to extract test summary.
-
-    Args:
-        output: Raw pytest stdout
-
-    Returns:
-        Dictionary with passed, failed, skipped counts
-    """
+    """Parse pytest output to extract test summary."""
     summary = {
         "passed": 0,
         "failed": 0,
@@ -276,9 +291,6 @@ def _parse_test_summary(output: str) -> dict:
     for line in reversed(lines):
         line_lower = line.lower()
         if "passed" in line_lower or "failed" in line_lower:
-            import re
-
-            # Extract numbers
             passed = re.search(r"(\d+)\s*passed", line_lower)
             failed = re.search(r"(\d+)\s*failed", line_lower)
             skipped = re.search(r"(\d+)\s*skipped", line_lower)
